@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 --- 
 
+## 4.0.3 (12/16/2026)
+Release of the fork [ObjectiveC-Lib/AFNetworking](https://github.com/ObjectiveC-Lib/AFNetworking).
+
+#### Fixed
+* `invalidateSessionCancelingTasks:resetSession:` with running tasks: their callbacks were lost or mixed up with those of new tasks, because task identifiers start again in the new session.
+* Crash when a task was created while another thread reset the session.
+* Upload progress was never reported for some small bodies, because the system did not report it.
+
+## 4.0.2 (12/15/2026)
+Release of the fork [ObjectiveC-Lib/AFNetworking](https://github.com/ObjectiveC-Lib/AFNetworking).
+
+#### Fixed
+* Removed the import of the private header `<netinet6/in6.h>`, which newer Xcode versions reject.
+
 ## [4.0.1]((https://github.com/AFNetworking/AFNetworking/releases/tag/4.0.0) (04/19/2020)
 Release on Sunday, April 19, 2020. All issues associated with this milestone can be found using this [filter](https://github.com/AFNetworking/AFNetworking/milestone/20?closed=1).
 

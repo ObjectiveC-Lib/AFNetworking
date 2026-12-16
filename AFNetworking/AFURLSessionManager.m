@@ -271,8 +271,8 @@ didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics AF_API_AVAILABLE(i
     totalBytesSent:(int64_t)totalBytesSent
 totalBytesExpectedToSend:(int64_t)totalBytesExpectedToSend{
     
-    self.uploadProgress.totalUnitCount = task.countOfBytesExpectedToSend;
-    self.uploadProgress.completedUnitCount = task.countOfBytesSent;
+    self.uploadProgress.totalUnitCount = totalBytesExpectedToSend;
+    self.uploadProgress.completedUnitCount = totalBytesSent;
 }
 
 #pragma mark - NSURLSessionDownloadDelegate
@@ -449,7 +449,8 @@ static NSString * const AFNSURLSessionTaskDidSuspendNotification = @"com.alamofi
 @property (readwrite, nonatomic, strong) NSURLSessionConfiguration *sessionConfiguration;
 @property (readwrite, nonatomic, strong) NSOperationQueue *operationQueue;
 @property (readwrite, nonatomic, strong) NSURLSession *session;
-@property (readwrite, nonatomic, strong) NSMutableDictionary *mutableTaskDelegatesKeyedByTaskIdentifier;
+// By task, not by its identifier: that is only unique within one session, and a reset replaces the session
+@property (readwrite, nonatomic, strong) NSMapTable <NSURLSessionTask *, AFURLSessionManagerTaskDelegate *> *mutableTaskDelegatesKeyedByTask;
 @property (readonly, nonatomic, copy) NSString *taskDescriptionForSessionTasks;
 @property (readwrite, nonatomic, strong) NSLock *lock;
 @property (readwrite, nonatomic, copy) AFURLSessionDidBecomeInvalidBlock sessionDidBecomeInvalid;
@@ -501,7 +502,8 @@ static NSString * const AFNSURLSessionTaskDidSuspendNotification = @"com.alamofi
     self.reachabilityManager = [AFNetworkReachabilityManager sharedManager];
 #endif
 
-    self.mutableTaskDelegatesKeyedByTaskIdentifier = [[NSMutableDictionary alloc] init];
+    self.mutableTaskDelegatesKeyedByTask = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality
+                                                                 valueOptions:NSPointerFunctionsStrongMemory];
 
     self.lock = [[NSLock alloc] init];
     self.lock.name = AFURLSessionManagerLockName;
@@ -535,8 +537,8 @@ static NSString * const AFNSURLSessionTaskDidSuspendNotification = @"com.alamofi
         if (!_session) {
             _session = [NSURLSession sessionWithConfiguration:self.sessionConfiguration delegate:self delegateQueue:self.operationQueue];
         }
+        return _session;
     }
-    return _session;
 }
 
 #pragma mark -
@@ -575,7 +577,7 @@ static NSString * const AFNSURLSessionTaskDidSuspendNotification = @"com.alamofi
 
     AFURLSessionManagerTaskDelegate *delegate = nil;
     [self.lock lock];
-    delegate = self.mutableTaskDelegatesKeyedByTaskIdentifier[@(task.taskIdentifier)];
+    delegate = [self.mutableTaskDelegatesKeyedByTask objectForKey:task];
     [self.lock unlock];
 
     return delegate;
@@ -588,7 +590,7 @@ static NSString * const AFNSURLSessionTaskDidSuspendNotification = @"com.alamofi
     NSParameterAssert(delegate);
 
     [self.lock lock];
-    self.mutableTaskDelegatesKeyedByTaskIdentifier[@(task.taskIdentifier)] = delegate;
+    [self.mutableTaskDelegatesKeyedByTask setObject:delegate forKey:task];
     [self addNotificationObserverForTask:task];
     [self.lock unlock];
 }
@@ -651,7 +653,7 @@ static NSString * const AFNSURLSessionTaskDidSuspendNotification = @"com.alamofi
 
     [self.lock lock];
     [self removeNotificationObserverForTask:task];
-    [self.mutableTaskDelegatesKeyedByTaskIdentifier removeObjectForKey:@(task.taskIdentifier)];
+    [self.mutableTaskDelegatesKeyedByTask removeObjectForKey:task];
     [self.lock unlock];
 }
 
@@ -698,13 +700,16 @@ static NSString * const AFNSURLSessionTaskDidSuspendNotification = @"com.alamofi
 #pragma mark -
 
 - (void)invalidateSessionCancelingTasks:(BOOL)cancelPendingTasks resetSession:(BOOL)resetSession {
-    if (cancelPendingTasks) {
-        [self.session invalidateAndCancel];
-    } else {
-        [self.session finishTasksAndInvalidate];
-    }
-    if (resetSession) {
-        self.session = nil;
+    // Tasks are created and registered under the same lock, so never in an invalid session, and none ends unregistered
+    @synchronized (self) {
+        if (cancelPendingTasks) {
+            [self.session invalidateAndCancel];
+        } else {
+            [self.session finishTasksAndInvalidate];
+        }
+        if (resetSession) {
+            self.session = nil;
+        }
     }
 }
 
@@ -734,9 +739,11 @@ static NSString * const AFNSURLSessionTaskDidSuspendNotification = @"com.alamofi
                              downloadProgress:(nullable void (^)(NSProgress *downloadProgress)) downloadProgressBlock
                             completionHandler:(nullable void (^)(NSURLResponse *response, id _Nullable responseObject,  NSError * _Nullable error))completionHandler {
 
-    NSURLSessionDataTask *dataTask = [self.session dataTaskWithRequest:request];
-
-    [self addDelegateForDataTask:dataTask uploadProgress:uploadProgressBlock downloadProgress:downloadProgressBlock completionHandler:completionHandler];
+    NSURLSessionDataTask *dataTask = nil;
+    @synchronized (self) {
+        dataTask = [self.session dataTaskWithRequest:request];
+        [self addDelegateForDataTask:dataTask uploadProgress:uploadProgressBlock downloadProgress:downloadProgressBlock completionHandler:completionHandler];
+    }
 
     return dataTask;
 }
@@ -748,12 +755,14 @@ static NSString * const AFNSURLSessionTaskDidSuspendNotification = @"com.alamofi
                                          progress:(void (^)(NSProgress *uploadProgress)) uploadProgressBlock
                                 completionHandler:(void (^)(NSURLResponse *response, id responseObject, NSError *error))completionHandler
 {
-    NSURLSessionUploadTask *uploadTask = [self.session uploadTaskWithRequest:request fromFile:fileURL];
-    
-    if (uploadTask) {
-        [self addDelegateForUploadTask:uploadTask
-                              progress:uploadProgressBlock
-                     completionHandler:completionHandler];
+    NSURLSessionUploadTask *uploadTask = nil;
+    @synchronized (self) {
+        uploadTask = [self.session uploadTaskWithRequest:request fromFile:fileURL];
+        if (uploadTask) {
+            [self addDelegateForUploadTask:uploadTask
+                                  progress:uploadProgressBlock
+                         completionHandler:completionHandler];
+        }
     }
 
     return uploadTask;
@@ -764,9 +773,11 @@ static NSString * const AFNSURLSessionTaskDidSuspendNotification = @"com.alamofi
                                          progress:(void (^)(NSProgress *uploadProgress)) uploadProgressBlock
                                 completionHandler:(void (^)(NSURLResponse *response, id responseObject, NSError *error))completionHandler
 {
-    NSURLSessionUploadTask *uploadTask = [self.session uploadTaskWithRequest:request fromData:bodyData];
-    
-    [self addDelegateForUploadTask:uploadTask progress:uploadProgressBlock completionHandler:completionHandler];
+    NSURLSessionUploadTask *uploadTask = nil;
+    @synchronized (self) {
+        uploadTask = [self.session uploadTaskWithRequest:request fromData:bodyData];
+        [self addDelegateForUploadTask:uploadTask progress:uploadProgressBlock completionHandler:completionHandler];
+    }
 
     return uploadTask;
 }
@@ -775,9 +786,11 @@ static NSString * const AFNSURLSessionTaskDidSuspendNotification = @"com.alamofi
                                                  progress:(void (^)(NSProgress *uploadProgress)) uploadProgressBlock
                                         completionHandler:(void (^)(NSURLResponse *response, id responseObject, NSError *error))completionHandler
 {
-    NSURLSessionUploadTask *uploadTask = [self.session uploadTaskWithStreamedRequest:request];
-
-    [self addDelegateForUploadTask:uploadTask progress:uploadProgressBlock completionHandler:completionHandler];
+    NSURLSessionUploadTask *uploadTask = nil;
+    @synchronized (self) {
+        uploadTask = [self.session uploadTaskWithStreamedRequest:request];
+        [self addDelegateForUploadTask:uploadTask progress:uploadProgressBlock completionHandler:completionHandler];
+    }
 
     return uploadTask;
 }
@@ -789,9 +802,11 @@ static NSString * const AFNSURLSessionTaskDidSuspendNotification = @"com.alamofi
                                           destination:(NSURL * (^)(NSURL *targetPath, NSURLResponse *response))destination
                                     completionHandler:(void (^)(NSURLResponse *response, NSURL *filePath, NSError *error))completionHandler
 {
-    NSURLSessionDownloadTask *downloadTask = [self.session downloadTaskWithRequest:request];
-    
-    [self addDelegateForDownloadTask:downloadTask progress:downloadProgressBlock destination:destination completionHandler:completionHandler];
+    NSURLSessionDownloadTask *downloadTask = nil;
+    @synchronized (self) {
+        downloadTask = [self.session downloadTaskWithRequest:request];
+        [self addDelegateForDownloadTask:downloadTask progress:downloadProgressBlock destination:destination completionHandler:completionHandler];
+    }
 
     return downloadTask;
 }
@@ -801,9 +816,11 @@ static NSString * const AFNSURLSessionTaskDidSuspendNotification = @"com.alamofi
                                              destination:(NSURL * (^)(NSURL *targetPath, NSURLResponse *response))destination
                                        completionHandler:(void (^)(NSURLResponse *response, NSURL *filePath, NSError *error))completionHandler
 {
-    NSURLSessionDownloadTask *downloadTask = [self.session downloadTaskWithResumeData:resumeData];
-
-    [self addDelegateForDownloadTask:downloadTask progress:downloadProgressBlock destination:destination completionHandler:completionHandler];
+    NSURLSessionDownloadTask *downloadTask = nil;
+    @synchronized (self) {
+        downloadTask = [self.session downloadTaskWithResumeData:resumeData];
+        [self addDelegateForDownloadTask:downloadTask progress:downloadProgressBlock destination:destination completionHandler:completionHandler];
+    }
 
     return downloadTask;
 }
@@ -1093,6 +1110,23 @@ didCompleteWithError:(NSError *)error
 }
 
 #if AF_CAN_INCLUDE_SESSION_TASK_METRICS
+/// The system sometimes sends a small body without calling `URLSession:task:didSendBodyData:...`, but the metrics have its size.
+- (void)reportMissingUploadProgressOfTask:(NSURLSessionTask *)task
+                                  session:(NSURLSession *)session
+                                 delegate:(AFURLSessionManagerTaskDelegate *)delegate
+                                  metrics:(NSURLSessionTaskMetrics *)metrics AF_API_AVAILABLE(ios(10), macosx(10.12), watchos(3), tvos(10))
+{
+    if (@available(iOS 13, macOS 10.15, watchOS 6, tvOS 13, *)) {
+        NSURLSessionTaskTransactionMetrics *transaction = metrics.transactionMetrics.lastObject;
+        int64_t size = transaction.countOfRequestBodyBytesBeforeEncoding;
+        int64_t reported = delegate.uploadProgress.completedUnitCount;
+        // Only if the whole body was sent. The sent bytes can be more than its size, because of the framing.
+        if (size > reported && transaction.countOfRequestBodyBytesSent >= size) {
+            [self URLSession:session task:task didSendBodyData:size - reported totalBytesSent:size totalBytesExpectedToSend:size];
+        }
+    }
+}
+
 - (void)URLSession:(NSURLSession *)session
               task:(NSURLSessionTask *)task
 didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics AF_API_AVAILABLE(ios(10), macosx(10.12), watchos(3), tvos(10))
@@ -1100,6 +1134,7 @@ didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics AF_API_AVAILABLE(i
     AFURLSessionManagerTaskDelegate *delegate = [self delegateForTask:task];
     // Metrics may fire after URLSession:task:didCompleteWithError: is called, delegate may be nil
     if (delegate) {
+        [self reportMissingUploadProgressOfTask:task session:session delegate:delegate metrics:metrics];
         [delegate URLSession:session task:task didFinishCollectingMetrics:metrics];
     }
 

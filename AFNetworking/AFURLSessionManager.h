@@ -181,6 +181,9 @@ NS_ASSUME_NONNULL_BEGIN
 /**
  Invalidates the managed session, optionally canceling pending tasks and optionally resets given session.
  
+ After a reset, new tasks use a new session. Running tasks still call their own blocks. It can be called on any thread.
+ Without a reset, the manager can't create tasks any more.
+ 
  @param cancelPendingTasks  Whether or not to cancel pending tasks.
  @param resetSession        Whether or not to reset the session of the manager.
  */
